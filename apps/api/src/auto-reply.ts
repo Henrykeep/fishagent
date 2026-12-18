@@ -750,9 +750,18 @@ export class AutoReplyService {
         reply = `关于敏感凭证类信息我无法提供；${reply}`;
       }
       const replyDigest = digestJson({ reply });
+      const coveredBuyerMessageIds = [...new Set([
+        inboundMessage.id,
+        ...(context.pendingBuyerMessages ?? []).map((message) => message.id),
+      ])];
       await updateRun({ status: 'generated', replyDigest, eventPayload: {
         input: { kind: 'reply_generation', intent: classification.intent, contextDigest },
-        output: { replyDigest, outputLength: reply.length },
+        output: {
+          replyDigest,
+          outputLength: reply.length,
+          pendingBuyerMessageCount: coveredBuyerMessageIds.length,
+          pendingBuyerMessageIds: coveredBuyerMessageIds,
+        },
       } });
       const segments = await this.resolveReplySegments(runtime.generator, generatedReply?.segments, reply, runtime, deadline);
       if (this.repairRuntime?.enabled) {

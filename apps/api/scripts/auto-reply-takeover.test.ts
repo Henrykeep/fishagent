@@ -949,6 +949,65 @@ test('persisted takeover coverage coalesces a queued message after service recre
   }
 });
 
+test('persisted refreshed coverage coalesces a message queued after the leader finishes', { concurrency: false }, async () => {
+  const { runtime, adminId, conversation } = await bootRuntime('takeover-refresh-coverage', 0);
+  try {
+    let releaseFirstGeneration!: () => void;
+    const firstGenerationGate = new Promise<void>((resolve) => { releaseFirstGeneration = resolve; });
+    let generationCalls = 0;
+    let sends = 0;
+    const seenContexts: string[][] = [];
+    const service = new AutoReplyService(runtime.store, runtime.messages, async () => 'takeover-refresh-coverage-audit', {
+      sendMode: 'simulate',
+      buyerAllowlist: ['买家'],
+      sendDelaySeconds: 0,
+      generator: {
+        generate: async ({ context }) => {
+          generationCalls += 1;
+          seenContexts.push([
+            context.inboundMessage.bodyText ?? '',
+            ...(context.pendingBuyerMessages ?? []).map((message) => message.bodyText ?? ''),
+          ]);
+          if (generationCalls === 1) await firstGenerationGate;
+          return '已合并处理连续消息。';
+        },
+      },
+      sender: {
+        async send() {
+          sends += 1;
+          return { outcome: 'simulated' as const, externalMessageRef: `takeover-refresh-coverage-${sends}` };
+        },
+      },
+    });
+    const first = await runtime.store.createMessage({ adminId, conversationId: conversation.id, direction: 'inbound', senderRole: 'buyer', bodyType: 'text', bodyText: '第一条问题', source: 'system', externalMessageRef: 'takeover-refresh-coverage-1.PNM' });
+    const firstRun = service.processInbound({ adminId, conversationId: conversation.id, inboundMessageId: first.message.id, senderName: '买家' });
+    await wait(20);
+    const second = await runtime.store.createMessage({ adminId, conversationId: conversation.id, direction: 'inbound', senderRole: 'buyer', bodyType: 'text', bodyText: '第一条生成后才到的第二条问题', source: 'system', externalMessageRef: 'takeover-refresh-coverage-2.PNM' });
+    releaseFirstGeneration();
+    const firstResult = await firstRun;
+    assert.equal(firstResult.run.status, 'persisted');
+    assert.equal(generationCalls, 2);
+    assert.ok(seenContexts.at(-1)?.includes('第一条问题'));
+    assert.ok(seenContexts.at(-1)?.includes('第一条生成后才到的第二条问题'));
+
+    const restartedService = new AutoReplyService(runtime.store, runtime.messages, async () => 'takeover-refresh-coverage-audit-2', {
+      sendMode: 'simulate',
+      buyerAllowlist: ['买家'],
+      sendDelaySeconds: 0,
+      generator: { generate: async () => { throw new Error('SECOND_MESSAGE_SHOULD_BE_COALESCED'); } },
+      sender: { async send() { throw new Error('SECOND_MESSAGE_SHOULD_NOT_SEND'); } },
+    });
+    const secondResult = await restartedService.processInbound({ adminId, conversationId: conversation.id, inboundMessageId: second.message.id, senderName: '买家' });
+    assert.equal(secondResult.run.status, 'skipped', JSON.stringify({ failureCode: secondResult.run.failureCode, status: secondResult.run.status }));
+    assert.equal(secondResult.run.failureCode, 'AUTO_REPLY_COALESCED_INTO_INITIAL_WINDOW');
+    assert.equal(sends, 1);
+    const messages = await runtime.messages.listMessages(adminId, conversation.id, { limit: 50 });
+    assert.equal(messages.items.filter((message) => message.direction === 'outbound' && message.source === 'ai').length, 1);
+  } finally {
+    await runtime.close();
+  }
+});
+
 test('human intervention during segmented sending stops remaining AI segments', { concurrency: false }, async () => {
   const { runtime, adminId, conversation } = await bootRuntime('takeover-segment', 0);
   try {
