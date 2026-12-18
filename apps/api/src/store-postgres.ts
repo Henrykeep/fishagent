@@ -1755,6 +1755,31 @@ export class PostgresStore implements Store {
     const result = await this.pool.query('select m.* from messages.messages m where m.id::text=$1 and m.conversation_id=$2', [messageId, conversationId]);
     return result.rows[0] ? this.toMessage(result.rows[0]) : undefined;
   }
+
+  async resumeAiHandlingIfIdle(input: { adminId: string; conversationId: string; idleMs: number; observedAt?: string }): Promise<ConversationRecord | undefined> {
+    const observedAt = input.observedAt ?? new Date().toISOString();
+    const observedMs = Date.parse(observedAt);
+    if (!Number.isFinite(observedMs)) throw new Error('INVALID_OBSERVED_AT');
+    const cutoff = new Date(observedMs - Math.max(0, input.idleMs)).toISOString();
+    const result = await this.pool.query(`update messages.conversations c
+      set handling_mode='ai',
+          version=c.version+1,
+          updated_at=greatest(c.updated_at, $4::timestamptz)
+      where c.id=$1
+        and c.handling_mode='human'
+        and exists (select 1 from auth.account_scopes scope where scope.account_id=c.account_id and scope.admin_id=$2 and scope.status='active' and (scope.expires_at is null or scope.expires_at>now()))
+        and not exists (
+          select 1 from messages.messages m
+          where m.conversation_id=c.id
+            and m.direction='outbound'
+            and m.sender_role='agent'
+            and m.source='human'
+            and m.created_at>$3::timestamptz
+        )
+      returning c.*`, [input.conversationId, input.adminId, cutoff, observedAt]);
+    return result.rows[0] ? this.toConversation(result.rows[0]) : undefined;
+  }
+
   async listMessages(adminId: string, conversationId: string, query: MessageListQuery): Promise<MessageListResult> {
     const conversation = await this.getConversation(adminId, conversationId);
     if (!conversation) return { items: [], hasMore: false, latestCursor: 0, hasMoreHistory: false };
@@ -1896,12 +1921,13 @@ export class PostgresStore implements Store {
       await client.query('begin');
       const id = createId();
       const createdAt = input.createdAt ?? new Date().toISOString();
-      const messageResult = await client.query('insert into messages.messages (id,conversation_id,account_id,direction,sender_role,body_type,body_text,body_ref,external_message_ref,source,order_ref,product_ref,risk_flags,handling_mode,created_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15) returning *', [id, conversation.id, conversation.accountId, input.direction, input.senderRole, input.bodyType, input.bodyText ?? null, input.bodyRef ?? null, input.externalMessageRef ?? null, input.source ?? null, input.orderRef ?? null, input.productRef ?? null, JSON.stringify(input.riskFlags ?? []), conversation.handlingMode, createdAt]);
+      const manualTakeover = input.direction === 'outbound' && input.senderRole === 'agent' && input.source === 'human';
+      const messageResult = await client.query('insert into messages.messages (id,conversation_id,account_id,direction,sender_role,body_type,body_text,body_ref,external_message_ref,source,order_ref,product_ref,risk_flags,handling_mode,created_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15) returning *', [id, conversation.id, conversation.accountId, input.direction, input.senderRole, input.bodyType, input.bodyText ?? null, input.bodyRef ?? null, input.externalMessageRef ?? null, input.source ?? null, input.orderRef ?? null, input.productRef ?? null, JSON.stringify(input.riskFlags ?? []), manualTakeover ? 'human' : conversation.handlingMode, createdAt]);
       for (const alias of input.externalMessageRefAliases ?? []) {
         if (!alias || alias === input.externalMessageRef) continue;
         await client.query('insert into messages.message_external_ref_aliases (account_id,conversation_id,message_id,external_message_ref) values ($1,$2,$3,$4) on conflict (account_id,external_message_ref) do nothing', [conversation.accountId, conversation.id, id, alias]);
       }
-      const updated = await client.query("update messages.conversations set unread_count=unread_count + case when $2='inbound' then 1 else 0 end, last_message_preview=case when last_message_at is null or $4::timestamptz>=last_message_at then $3 else last_message_preview end, last_message_at=greatest(coalesce(last_message_at,$4::timestamptz),$4::timestamptz), version=version+1, updated_at=greatest(updated_at, $4::timestamptz) where id=$1 returning *", [conversation.id, input.direction, input.bodyText?.slice(0, 180) ?? null, createdAt]);
+      const updated = await client.query("update messages.conversations set unread_count=unread_count + case when $2='inbound' then 1 else 0 end, last_message_preview=case when last_message_at is null or $4::timestamptz>=last_message_at then $3 else last_message_preview end, last_message_at=greatest(coalesce(last_message_at,$4::timestamptz),$4::timestamptz), handling_mode=case when $5::boolean then 'human' else handling_mode end, version=version+1, updated_at=greatest(updated_at, $4::timestamptz) where id=$1 returning *", [conversation.id, input.direction, input.bodyText?.slice(0, 180) ?? null, createdAt, manualTakeover]);
       // Serialize cursor allocation per conversation. PostgreSQL does not allow
       // FOR UPDATE on an aggregate result, so use a transaction-scoped advisory
       // lock before reading max(cursor) and inserting the next event.

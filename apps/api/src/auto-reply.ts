@@ -163,6 +163,7 @@ export interface AutoReplyServiceOptions {
   maxReplyLength?: number;
   replySegmentDelayMs?: number;
   sendDelaySeconds?: number;
+  humanTakeoverIdleSeconds?: number;
   classifier?: RuleBasedIntentClassifier;
   generator?: AutoReplyGenerator;
   sender?: AutoReplySender;
@@ -220,6 +221,7 @@ export class AutoReplyService {
   private readonly maxReplyLength: number;
   private readonly replySegmentDelayMs: number;
   private readonly sendDelaySeconds: number;
+  private readonly humanTakeoverIdleSeconds: number;
   private readonly classifier: RuleBasedIntentClassifier;
   private readonly generator: AutoReplyGenerator;
   private readonly acknowledgementEvaluator?: AutoReplyAcknowledgementEvaluator;
@@ -248,6 +250,7 @@ export class AutoReplyService {
     this.maxReplyLength = Math.max(30, Math.min(options.maxReplyLength ?? 500, 2_000));
     this.replySegmentDelayMs = Math.max(0, Math.min(options.replySegmentDelayMs ?? 350, 30_000));
     this.sendDelaySeconds = Math.max(0, Math.min(options.sendDelaySeconds ?? 0, 86_400));
+    this.humanTakeoverIdleSeconds = Math.max(0, Math.min(options.humanTakeoverIdleSeconds ?? 0, 86_400));
     this.classifier = options.classifier ?? new RuleBasedIntentClassifier();
     this.generator = options.generator ?? new TemplateAutoReplyGenerator();
     this.acknowledgementEvaluator = options.acknowledgementEvaluator;
@@ -312,6 +315,7 @@ export class AutoReplyService {
       }
       return { run: replay, inboundMessage };
     }
+    conversation = await this.resumeAiAfterHumanIdle(input.adminId, conversation);
     let run: AutoReplyRunRecord;
     let repair: AutoReplyRepairCandidateResult | undefined;
     let repairRoute: Awaited<ReturnType<AutoReplyRepairRuntime['routeInbound']>>;
@@ -473,6 +477,16 @@ export class AutoReplyService {
         buyer,
         payload: { ruleClassification, classification, modelDecidesRouting, hardSafety, allowlisted: true },
       });
+      if (conversation.handlingMode === 'human') {
+        const riskFlags = [...classification.riskFlags, 'human_mode'];
+        const humanClassification = { ...classification, decision: 'handoff' as const, riskFlags };
+        const updated = await updateRun({ status: 'handoff', decision: 'handoff', riskFlags, eventPayload: {
+          input: { kind: 'reply_gate', intent: classification.intent, decision: classification.decision, reason: 'human_mode' },
+          output: { decision: 'handoff', reason: 'human_mode', riskFlags },
+        } });
+        await this.recordAudit(input.adminId, conversation.accountId, run.id, requestId, traceId, { decision: 'handoff', intent: classification.intent, reason: 'human_mode', riskFlags });
+        return { run: updated ?? run, inboundMessage, classification: humanClassification };
+      }
       if (classification.decision === 'replied') {
         agentTakeoverActive = await this.isAgentTakeoverActive(input.adminId, conversation.id);
         if (!agentTakeoverActive && runtime.sendDelaySeconds > 0) {
@@ -662,9 +676,9 @@ export class AutoReplyService {
           classification = { ...classification, intent: safeClassification.intent, confidence: safeClassification.confidence, decision: 'replied', riskFlags: [...classification.riskFlags, 'sensitive_partial'] };
         }
       }
-      if (conversation.handlingMode === 'human' || repairHandoff) {
-        const riskFlags = [...classification.riskFlags, ...(conversation.handlingMode === 'human' ? ['human_mode'] : [])];
-        const reason = conversation.handlingMode === 'human' ? 'human_mode' : repairHandoff ? 'repair_policy_handoff' : hardSafety ? 'safety_gate' : 'classifier_handoff';
+      if (repairHandoff) {
+        const riskFlags = [...classification.riskFlags];
+        const reason = 'repair_policy_handoff';
         const updated = await updateRun({ status: 'handoff', decision: 'handoff', riskFlags, eventPayload: {
           input: { kind: 'reply_gate', intent: classification.intent, decision: classification.decision, reason },
           output: { decision: 'handoff', riskFlags },
@@ -988,6 +1002,17 @@ export class AutoReplyService {
     let resolvePromise!: () => void;
     const promise = new Promise<void>((resolve) => { resolvePromise = resolve; });
     return { key, promise, coveredMessageIds: new Set<string>(), resolve: resolvePromise };
+  }
+
+  private async resumeAiAfterHumanIdle(adminId: string, conversation: ConversationRecord): Promise<ConversationRecord> {
+    if (conversation.handlingMode !== 'human') return conversation;
+    const resumed = await this.store.resumeAiHandlingIfIdle({
+      adminId,
+      conversationId: conversation.id,
+      idleMs: this.humanTakeoverIdleSeconds * 1_000,
+      observedAt: new Date(this.now()).toISOString(),
+    });
+    return resumed ?? conversation;
   }
 
   private async isAgentTakeoverActive(adminId: string, conversationId: string): Promise<boolean> {

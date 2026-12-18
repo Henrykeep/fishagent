@@ -57,6 +57,7 @@ export interface AppConfig {
   objectStorageRegion: string;
   autoReplySendMode?: AutoReplySendMode;
   autoReplyMaxMessageAgeSeconds: number;
+  autoReplyHumanTakeoverIdleSeconds: number;
   buyerAllowlist?: string[];
   /** Product automation external writes remain blocked until all live gates pass. */
   productAutomationExecutionMode: ProductAutomationExecutionMode;
@@ -150,6 +151,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     objectStorageRegion: env.OBJECT_STORAGE_REGION?.trim() || 'us-east-1',
     autoReplySendMode,
     autoReplyMaxMessageAgeSeconds: resolveAutoReplyMaxMessageAgeSeconds(env.AUTO_REPLY_MAX_MESSAGE_AGE_SECONDS),
+    autoReplyHumanTakeoverIdleSeconds: nonNegativeInteger(env.AUTO_REPLY_HUMAN_TAKEOVER_IDLE_SECONDS, 600),
     buyerAllowlist,
     autoReplyRepairMode,
     autoReplyPolicyJson: env.AUTO_REPLY_POLICY_JSON?.trim() || undefined,
@@ -192,6 +194,12 @@ function positiveNumber(value: string | undefined, fallback: number): number {
 function positiveInteger(value: string | undefined, fallback: number): number {
   const parsed = Number(value);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function nonNegativeInteger(value: string | undefined, fallback: number): number {
+  if (value === undefined || !value.trim()) return fallback;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 function positiveIntegerOrUndefined(value: string | undefined): number | undefined {

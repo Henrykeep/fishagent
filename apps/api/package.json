@@ -50,7 +50,7 @@
     "test:auto-reply": "npm run build && node scripts/auto-reply-smoke.mjs",
     "test:auto-reply:e2e": "node --import tsx --test scripts/auto-reply-e2e.test.ts",
     "test:auto-reply:settings": "node --import tsx --test scripts/auto-reply-agent-settings.test.ts",
-    "test:auto-reply:postgres": "npm run build && node scripts/auto-reply-postgres-smoke.mjs",
+    "test:auto-reply:postgres": "npm run build && node scripts/auto-reply-postgres-smoke.mjs && node --import tsx --test scripts/human-takeover-postgres.test.ts",
     "test:auto-reply:outcome-review:postgres": "npm run build && node scripts/auto-reply-outcome-review-postgres-smoke.mjs",
     "test:auto-reply:activity-review:postgres": "npm run build && node scripts/auto-reply-activity-review-postgres-smoke.mjs",
     "test:auto-reply:buyer-push:postgres": "npm run build && node scripts/auto-reply-buyer-push-postgres-smoke.mjs",

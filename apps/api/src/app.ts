@@ -409,6 +409,7 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     maxReplyLength: autoReplyAgentConfig.maxReplyLength,
     replySegmentDelayMs: autoReplyAgentConfig.replySegmentDelayMs,
     sendDelaySeconds: autoReplyAgentConfig.sendDelaySeconds,
+    humanTakeoverIdleSeconds: config.autoReplyHumanTakeoverIdleSeconds,
     generator: autoReplyModelClient ? new ToolCallingAutoReplyAgent(store, autoReplyModelClient, autoReplyAgentConfig, { godView: autoReplyGodView }) : undefined,
     acknowledgementEvaluator: options.autoReplyAcknowledgementEvaluator,
     godView: autoReplyGodView,

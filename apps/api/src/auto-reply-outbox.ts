@@ -19,6 +19,7 @@ const NON_RETRYABLE_POLICY_CODES = new Set<string>([
   'AUTO_REPLY_DISABLED',
   'PRODUCT_AUTO_REPLY_DISABLED',
   'PRODUCT_AUTO_REPLY_BEFORE_ENABLE',
+  'AUTO_REPLY_HUMAN_TAKEOVER_ACTIVE',
 ]);
 
 export const AUTO_REPLY_SEND_OUTBOX_SCOPE = 'auto_reply_send';
@@ -166,6 +167,7 @@ export class ReliableExternalAutoReplySender implements AutoReplySender {
     if (!current || current.accountId !== input.accountId) throw new Error('CONVERSATION_NOT_FOUND');
     assertXianyuSystemUserPoolReady();
     if ([input.recipientRef, input.conversation.buyerRef, current.buyerRef].some(isXianyuSystemUser)) throw new Error(XIANYU_SYSTEM_USER_IGNORED);
+    if (current.handlingMode === 'human') throw new Error('AUTO_REPLY_HUMAN_TAKEOVER_ACTIVE');
     if (!isStoredTradeRoleFresh(current, current.itemRef) && this.resolveConversationTradeRole) {
       try {
         current = await this.resolveConversationTradeRole(input.adminId, current);

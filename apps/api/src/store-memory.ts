@@ -1333,6 +1333,27 @@ export class MemoryStore implements Store {
     if (!message || message.conversationId !== conversationId) return undefined;
     return { ...message, riskFlags: [...message.riskFlags] };
   }
+
+  async resumeAiHandlingIfIdle(input: { adminId: string; conversationId: string; idleMs: number; observedAt?: string }): Promise<ConversationRecord | undefined> {
+    const current = this.conversations.get(input.conversationId);
+    if (!current || !(await this.hasAccountScope(input.adminId, current.accountId))) return undefined;
+    if (current.handlingMode !== 'human') return undefined;
+    const observedAt = Date.parse(input.observedAt ?? new Date().toISOString());
+    if (!Number.isFinite(observedAt)) throw new Error('INVALID_OBSERVED_AT');
+    const idleMs = Math.max(0, input.idleMs);
+    const cutoff = observedAt - idleMs;
+    const latestHumanReply = [...this.messages.values()]
+      .filter((message) => message.conversationId === current.id && message.direction === 'outbound' && message.senderRole === 'agent' && message.source === 'human')
+      .map((message) => Date.parse(message.createdAt))
+      .filter(Number.isFinite)
+      .sort((left, right) => right - left)[0];
+    if (latestHumanReply !== undefined && latestHumanReply > cutoff) return undefined;
+    current.handlingMode = 'ai';
+    current.version += 1;
+    current.updatedAt = new Date(Math.max(Date.parse(current.updatedAt), observedAt)).toISOString();
+    return { ...current };
+  }
+
   async listMessages(adminId: string, conversationId: string, query: MessageListQuery): Promise<MessageListResult> {
     const conversation = await this.getConversation(adminId, conversationId);
     if (!conversation) return { items: [], hasMore: false, latestCursor: 0, hasMoreHistory: false };
@@ -1451,7 +1472,9 @@ export class MemoryStore implements Store {
       }
     }
     const now = input.createdAt ?? new Date().toISOString();
-    const message: MessageRecord = { id: createId(), conversationId: conversation.id, accountId: conversation.accountId, direction: input.direction, senderRole: input.senderRole, bodyType: input.bodyType, bodyText: input.bodyText, bodyRef: input.bodyRef, redactionState: 'visible', status: 'created', readStatus: 0, externalMessageRef: input.externalMessageRef, source: input.source, orderRef: input.orderRef, productRef: input.productRef, riskFlags: [...(input.riskFlags ?? [])], handlingMode: conversation.handlingMode, createdAt: now };
+    const manualTakeover = input.direction === 'outbound' && input.senderRole === 'agent' && input.source === 'human';
+    const handlingMode = manualTakeover ? 'human' : conversation.handlingMode;
+    const message: MessageRecord = { id: createId(), conversationId: conversation.id, accountId: conversation.accountId, direction: input.direction, senderRole: input.senderRole, bodyType: input.bodyType, bodyText: input.bodyText, bodyRef: input.bodyRef, redactionState: 'visible', status: 'created', readStatus: 0, externalMessageRef: input.externalMessageRef, source: input.source, orderRef: input.orderRef, productRef: input.productRef, riskFlags: [...(input.riskFlags ?? [])], handlingMode, createdAt: now };
     this.messages.set(message.id, message);
     for (const alias of input.externalMessageRefAliases ?? []) {
       if (alias && alias !== input.externalMessageRef) this.inboundMessageAliases.set(`${conversation.accountId}:${conversation.id}:${alias}`, message.id);
@@ -1463,6 +1486,7 @@ export class MemoryStore implements Store {
     if (now > conversation.updatedAt) conversation.updatedAt = now;
     conversation.version += 1;
     if (message.direction === 'inbound') conversation.unreadCount += 1;
+    if (manualTakeover) conversation.handlingMode = 'human';
     const cursor = (this.conversationCursors.get(conversation.id) ?? 0) + 1;
     this.conversationCursors.set(conversation.id, cursor);
     const event: ConversationEventRecord = { eventId: createId(), conversationId: conversation.id, accountId: conversation.accountId, cursor, type: 'chat.message.created', occurredAt: now, traceId: input.traceId ?? `memory:${message.id}`, payload: { message: { ...message, riskFlags: [...message.riskFlags] }, conversation: { ...conversation } } };
