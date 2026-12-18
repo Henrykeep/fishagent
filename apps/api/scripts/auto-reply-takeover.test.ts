@@ -6,10 +6,11 @@ import { AutoReplyService, type AutoReplyContext, type AutoReplySendInput } from
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function bootRuntime(label: string, sendDelaySeconds = 1) {
+async function bootRuntime(label: string, sendDelaySeconds = 1, humanTakeoverIdleSeconds = 0) {
   const runtime = createApp(loadConfig({
     ...process.env,
     AUTO_REPLY_AGENT_SEND_DELAY_SECONDS: String(sendDelaySeconds),
+    AUTO_REPLY_HUMAN_TAKEOVER_IDLE_SECONDS: String(humanTakeoverIdleSeconds),
     AUTO_REPLY_AGENT_DEBOUNCE_MS: '0',
     AUTO_REPLY_AGENT_REPLY_SEGMENT_DELAY_MS: '0',
     HOST: '127.0.0.1',
@@ -224,9 +225,10 @@ test('active takeover does not skip a message arriving after an AI send when del
 test('takeover context follows conversation event order when buyer timestamps are out of order', { concurrency: false }, async () => {
   const { runtime, adminId, conversation } = await bootRuntime('takeover-event-order', 0);
   try {
-    await runtime.store.createMessage({ adminId, conversationId: conversation.id, direction: 'outbound', senderRole: 'agent', bodyType: 'text', bodyText: '之前的自动回复', source: 'ai', createdAt: '2026-09-26T00:00:10.000Z' });
-    const first = await runtime.store.createMessage({ adminId, conversationId: conversation.id, direction: 'inbound', senderRole: 'buyer', bodyType: 'text', bodyText: '时间戳偏早的第一个问题', source: 'system', externalMessageRef: 'takeover-event-order-1.PNM', createdAt: '2026-09-26T00:00:05.000Z' });
-    await runtime.store.createMessage({ adminId, conversationId: conversation.id, direction: 'inbound', senderRole: 'buyer', bodyType: 'text', bodyText: '时间戳偏早的第二个问题', source: 'system', externalMessageRef: 'takeover-event-order-2.PNM', createdAt: '2026-09-26T00:00:06.000Z' });
+    const baseMs = Date.now() - 20_000;
+    await runtime.store.createMessage({ adminId, conversationId: conversation.id, direction: 'outbound', senderRole: 'agent', bodyType: 'text', bodyText: '之前的自动回复', source: 'ai', createdAt: new Date(baseMs + 10_000).toISOString() });
+    const first = await runtime.store.createMessage({ adminId, conversationId: conversation.id, direction: 'inbound', senderRole: 'buyer', bodyType: 'text', bodyText: '时间戳偏早的第一个问题', source: 'system', externalMessageRef: 'takeover-event-order-1.PNM', createdAt: new Date(baseMs + 5_000).toISOString() });
+    await runtime.store.createMessage({ adminId, conversationId: conversation.id, direction: 'inbound', senderRole: 'buyer', bodyType: 'text', bodyText: '时间戳偏早的第二个问题', source: 'system', externalMessageRef: 'takeover-event-order-2.PNM', createdAt: new Date(baseMs + 6_000).toISOString() });
     let seenPending: string[] = [];
     const service = new AutoReplyService(runtime.store, runtime.messages, async () => 'takeover-event-order-audit', {
       sendMode: 'simulate',
@@ -982,6 +984,60 @@ test('human intervention during segmented sending stops remaining AI segments', 
     const messages = await runtime.messages.listMessages(adminId, conversation.id, { limit: 50 });
     assert.equal(result.run.failureCode, 'AUTO_REPLY_CANCELLED_BY_HUMAN_REPLY', JSON.stringify({ status: result.run.status, decision: result.run.decision, failureCode: result.run.failureCode, messages: messages.items.map((message) => ({ direction: message.direction, senderRole: message.senderRole, source: message.source, bodyText: message.bodyText })) }));
     assert.equal(messages.items.filter((message) => message.direction === 'outbound' && message.source === 'ai').length, 0);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('manual seller reply activates a persistent human handling lease', { concurrency: false }, async () => {
+  const { runtime, adminId, account, conversation } = await bootRuntime('human-lease-active', 0, 60);
+  try {
+    const first = await runtime.xianyuIm.handleExternalEvent(adminId, inbound(account.id, conversation.externalConversationRef!, 'human-lease-active-1.PNM', '第一个问题'));
+    assert.equal(first.autoReply?.run.status, 'persisted');
+    assert.equal((await runtime.store.getConversation(adminId, conversation.id))?.handlingMode, 'ai');
+
+    await runtime.messages.createMessage({
+      adminId,
+      conversationId: conversation.id,
+      direction: 'outbound',
+      senderRole: 'agent',
+      bodyType: 'text',
+      bodyText: '我先人工处理。',
+      source: 'human',
+      requestId: 'human-lease-active-human',
+      traceId: 'human-lease-active-human',
+    });
+    assert.equal((await runtime.store.getConversation(adminId, conversation.id))?.handlingMode, 'human');
+
+    const second = await runtime.xianyuIm.handleExternalEvent(adminId, inbound(account.id, conversation.externalConversationRef!, 'human-lease-active-2.PNM', '人工接手后的第二个问题'));
+    assert.equal(second.autoReply?.run.status, 'handoff');
+    const messages = await runtime.messages.listMessages(adminId, conversation.id, { limit: 50 });
+    assert.equal(messages.items.filter((message) => message.direction === 'outbound' && message.source === 'ai').length, 1);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('human handling lease expires after the configured idle window', { concurrency: false }, async () => {
+  const { runtime, adminId, account, conversation } = await bootRuntime('human-lease-expired', 0, 2);
+  try {
+    await runtime.messages.createMessage({
+      adminId,
+      conversationId: conversation.id,
+      direction: 'outbound',
+      senderRole: 'agent',
+      bodyType: 'text',
+      bodyText: '之前的人工回复。',
+      source: 'human',
+      createdAt: new Date(Date.now() - 5_000).toISOString(),
+      requestId: 'human-lease-expired-human',
+      traceId: 'human-lease-expired-human',
+    });
+    assert.equal((await runtime.store.getConversation(adminId, conversation.id))?.handlingMode, 'human');
+
+    const result = await runtime.xianyuIm.handleExternalEvent(adminId, inbound(account.id, conversation.externalConversationRef!, 'human-lease-expired-1.PNM', '人工空闲后的新问题'));
+    assert.equal(result.autoReply?.run.status, 'persisted');
+    assert.equal((await runtime.store.getConversation(adminId, conversation.id))?.handlingMode, 'ai');
   } finally {
     await runtime.close();
   }

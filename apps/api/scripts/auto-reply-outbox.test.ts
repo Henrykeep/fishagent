@@ -61,6 +61,91 @@ test('targeted claim does not steal a different pending outbox job during replay
   assert.equal((await f.store.getAutoReplyOutbox('auto_reply_send', secondInput.requestId))?.status, 'succeeded');
 });
 
+test('live sender blocks a pending AI send once the seller takes over the conversation', async () => {
+  const f = await fixture();
+  let calls = 0;
+  const sender = new ReliableExternalAutoReplySender(f.store, f.messages, async () => {
+    calls += 1;
+    return { externalMessageRef: 'must-not-send.PNM' };
+  });
+  await f.messages.createMessage({
+    adminId: f.admin.id,
+    conversationId: f.conversation.id,
+    direction: 'outbound',
+    senderRole: 'agent',
+    bodyType: 'text',
+    bodyText: '人工接手',
+    source: 'human',
+    requestId: 'outbox-human-takeover',
+    traceId: 'outbox-human-takeover',
+  });
+  const input = {
+    adminId: f.admin.id,
+    accountId: f.account.id,
+    requestId: 'outbox-human-takeover-request',
+    traceId: 'outbox-human-takeover-trace',
+    runId: 'outbox-human-takeover-run',
+    inboundMessageId: 'inbound-human-takeover',
+    conversation: f.conversation,
+    recipientRef: f.conversation.buyerRef,
+    text: '这条 AI 回复不应发送。',
+    mode: 'live' as const,
+  };
+  await assert.rejects(sender.send(input), /AUTO_REPLY_HUMAN_TAKEOVER_ACTIVE/);
+  assert.equal(calls, 0);
+  assert.equal((await f.store.getAutoReplyOutbox('auto_reply_send', input.requestId))?.status, 'dead_lettered');
+});
+
+test('outbox recovery suppresses a pre-existing AI send after the seller takes over', async () => {
+  const f = await fixture();
+  let calls = 0;
+  const sender = new ReliableExternalAutoReplySender(f.store, f.messages, async () => {
+    calls += 1;
+    return { externalMessageRef: 'must-not-recover.PNM' };
+  });
+  const requestId = 'outbox-human-recovery-request';
+  const runId = 'outbox-human-recovery-run';
+  await f.store.enqueueAutoReplyOutbox({
+    scope: 'auto_reply_send',
+    aggregateType: 'auto_reply_run',
+    aggregateId: runId,
+    operation: 'send_text',
+    idempotencyKey: requestId,
+    payload: {
+      adminId: f.admin.id,
+      accountId: f.account.id,
+      conversationId: f.conversation.id,
+      recipientRef: f.conversation.buyerRef,
+      text: '崩溃恢复时不应发送。',
+      requestId,
+      traceId: 'outbox-human-recovery-trace',
+      runId,
+      inboundMessageId: 'inbound-human-recovery',
+      conversation: {
+        id: f.conversation.id,
+        accountId: f.conversation.accountId,
+        buyerRef: f.conversation.buyerRef,
+        externalConversationRef: f.conversation.externalConversationRef,
+      },
+    },
+  });
+  await f.messages.createMessage({
+    adminId: f.admin.id,
+    conversationId: f.conversation.id,
+    direction: 'outbound',
+    senderRole: 'agent',
+    bodyType: 'text',
+    bodyText: '人工优先',
+    source: 'human',
+    requestId: 'outbox-human-recovery',
+    traceId: 'outbox-human-recovery',
+  });
+  const recovered = await sender.recoverRun({ adminId: f.admin.id, runId });
+  assert.deepEqual(recovered.outboundMessageIds, []);
+  assert.equal(calls, 0);
+  assert.equal((await f.store.getAutoReplyOutbox('auto_reply_send', requestId))?.status, 'dead_lettered');
+});
+
 test('Xianyu sendText derives a stable external uuid from requestId', async () => {
   const client = new XianyuImClient({ accountId: 'account-1', credential: { cookieHeader: 'unb=seller-1', accessToken: 'token' } });
   const bodies: unknown[][] = [];
